@@ -28,9 +28,9 @@ class Job(Base):
         return {
             "id": self.id,
             "status": self.status,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "started_at": self.started_at.isoformat() if self.started_at else None,
-            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at is not None else None,
+            "started_at": self.started_at.isoformat() if self.started_at is not None else None,
+            "completed_at": self.completed_at.isoformat() if self.completed_at is not None else None,
         }
 
 
@@ -62,9 +62,9 @@ class Task(Base):
             "status": self.status,
             "error": self.error,
             "attempt_count": self.attempt_count,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "started_at": self.started_at.isoformat() if self.started_at else None,
-            "completed_at": self.completed_at.isoformat() if self.completed_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at is not None else None,
+            "started_at": self.started_at.isoformat() if self.started_at is not None else None,
+            "completed_at": self.completed_at.isoformat() if self.completed_at is not None else None,
         }
 
 
@@ -92,8 +92,8 @@ class Record(Base):
             "task_id": self.task_id,
             "title": self.title,
             "link": self.link,
-            "published_date": self.published_date.isoformat() if self.published_date else None,
+            "published_date": self.published_date.isoformat() if self.published_date is not None else None,
             "author": self.author,
             "summary": self.summary,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at is not None else None,
         }

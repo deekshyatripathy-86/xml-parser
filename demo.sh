@@ -21,7 +21,7 @@ fi
 
 # Start services
 echo -e "${YELLOW}Starting services...${NC}"
-docker-compose up -d --quiet
+docker-compose up -d
 
 # Wait for API to be ready
 echo -e "${YELLOW}Waiting for API to be ready...${NC}"

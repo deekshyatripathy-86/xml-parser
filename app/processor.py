@@ -6,10 +6,12 @@ import asyncio
 import aiohttp
 import feedparser
 from datetime import datetime
+from pathlib import Path
 from typing import List, Optional
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
+import openpyxl
 from sqlalchemy.orm import Session
 from app.models import Task, Record
 from app.db import SessionLocal
@@ -36,21 +38,6 @@ class XMLProcessor:
     MAX_RETRIES = 3
     RETRY_BACKOFF = (1, 2, 4)  # Exponential backoff in seconds
     
-    # Sample XML URLs for demo (will be replaced by fetching from Google Sheets)
-    SAMPLE_URLS = [
-        "https://feeds.arstechnica.com/arstechnica/index",
-        "https://feeds.bloomberg.com/markets/news.rss",
-        "https://feeds.cnbc.com/cnbc/snpticker",
-        "https://rss.nytimes.com/services/xml/rss/nyt/HomePage.xml",
-        "https://feeds.reuters.com/reuters/businessNews",
-        "https://feeds.techcrunch.com/",
-        "https://feeds.theverge.com/",
-        "https://www.reddit.com/r/programming/.rss",
-        "https://news.ycombinator.com/rss",
-        "https://hackernews.io/best/rss",
-        # Add more URLs to reach 100...
-    ]
-    
     def __init__(self, job_id: str):
         self.job_id = job_id
         self.session = None
@@ -58,22 +45,99 @@ class XMLProcessor:
     
     async def fetch_xml_urls(self) -> List[str]:
         """
-        Fetch XML URLs from Google Sheets.
-        Falls back to sample URLs if sheet access fails.
+        Fetch XML URLs from the workbook `XML List.xlsx` only.
+        Returns an empty list if the workbook is missing or contains no URLs.
         """
         try:
-            # Attempt to fetch from Google Sheets API
-            # For now, using sample URLs repeated to reach 100
-            urls = self.SAMPLE_URLS * 10  # Repeat to get ~100 URLs
-            return urls[:100]  # Return exactly 100
-        except Exception as e:
-            logger.warning(
-                "fetch_urls_failed",
-                job_id=self.job_id,
-                error=str(e),
+            excel_urls = self._load_urls_from_excel()
+            if not excel_urls:
+                logger.error(
+                    "excel_urls_missing_or_empty",
+                    extra={
+                        "job_id": self.job_id,
+                        "path": str(Path.cwd() / "XML List.xlsx"),
+                    },
+                )
+                return []
+
+            logger.info(
+                "urls_loaded_from_excel",
+                extra={
+                    "job_id": self.job_id,
+                    "url_count": len(excel_urls),
+                    "source": "XML List.xlsx",
+                },
             )
-            # Fallback to sample URLs
-            return self.SAMPLE_URLS * 10
+            return excel_urls[:100]
+        except Exception as e:
+            logger.error(
+                "fetch_urls_failed",
+                extra={"job_id": self.job_id, "error": str(e)},
+            )
+            return []
+
+    def _load_urls_from_excel(self) -> List[str]:
+        """Load URL list from the workbook XML List.xlsx if it exists."""
+        workbook_path = Path.cwd() / "XML List.xlsx"
+        if not workbook_path.exists():
+            logger.warning(
+                "excel_missing",
+                extra={
+                    "job_id": self.job_id,
+                    "path": str(workbook_path),
+                },
+            )
+            return []
+
+        try:
+            workbook = openpyxl.load_workbook(workbook_path, read_only=True, data_only=True)
+            sheet = workbook.active
+            urls: list[str] = []
+
+            if sheet is None:
+                logger.warning(
+                    "excel_no_active_sheet",
+                    extra={"job_id": self.job_id, "path": str(workbook_path)},
+                )
+                return []
+
+            for idx, row in enumerate(sheet.iter_rows(values_only=True), start=1):
+                if not row:
+                    continue
+
+                value = row[0]
+                if value is None:
+                    continue
+
+                if isinstance(value, str):
+                    value = value.strip()
+                    if not value or value.lower() in {"url", "link", "xml url", "xml_url"}:
+                        continue
+                else:
+                    value = str(value).strip()
+
+                if value:
+                    urls.append(value)
+
+            if not urls:
+                logger.warning(
+                    "excel_empty",
+                    extra={
+                        "job_id": self.job_id,
+                        "path": str(workbook_path),
+                    },
+                )
+            return urls
+        except Exception as e:
+            logger.error(
+                "excel_load_failed",
+                extra={
+                    "job_id": self.job_id,
+                    "error": str(e),
+                    "path": str(workbook_path),
+                },
+            )
+            return []
     
     async def process_urls(self, urls: List[str], db: Session):
         """
@@ -97,10 +161,12 @@ class XMLProcessor:
             
             logger.info(
                 "urls_processing_completed",
-                job_id=self.job_id,
-                total_urls=len(urls),
-                completed=sum(1 for r in results if r is True),
-                failed=sum(1 for r in results if r is False),
+                extra={
+                    "job_id": self.job_id,
+                    "total_urls": len(urls),
+                    "completed": sum(1 for r in results if r is True),
+                    "failed": sum(1 for r in results if r is False),
+                },
             )
         finally:
             await self.session.close()
@@ -110,7 +176,10 @@ class XMLProcessor:
         Process a single URL with retry logic.
         Returns True if successful, False if failed.
         """
-        async with self.semaphore:
+        semaphore = self.semaphore
+        if semaphore is None:
+            raise RuntimeError("Semaphore not initialized")
+        async with semaphore:
             for attempt in range(self.MAX_RETRIES):
                 try:
                     # Get or create task record
@@ -126,16 +195,18 @@ class XMLProcessor:
                         db.commit()
                     
                     # Mark as in progress
-                    task.status = "in_progress"
-                    task.started_at = datetime.utcnow()
-                    task.attempt_count = attempt + 1
+                    task.status = "in_progress"  # type: ignore
+                    task.started_at = datetime.utcnow()  # type: ignore
+                    task.attempt_count = attempt + 1  # type: ignore
                     db.commit()
                     
                     logger.info(
                         "fetch_started",
-                        job_id=self.job_id,
-                        url=url,
-                        attempt=attempt + 1,
+                        extra={
+                            "job_id": self.job_id,
+                            "url": url,
+                            "attempt": attempt + 1,
+                        },
                     )
                     
                     # Fetch XML
@@ -143,9 +214,11 @@ class XMLProcessor:
                     
                     logger.info(
                         "fetch_succeeded",
-                        job_id=self.job_id,
-                        url=url,
-                        content_length=len(xml_content),
+                        extra={
+                            "job_id": self.job_id,
+                            "url": url,
+                            "content_length": len(xml_content),
+                        },
                     )
                     
                     # Parse and extract records
@@ -153,24 +226,28 @@ class XMLProcessor:
                     
                     logger.info(
                         "parse_succeeded",
-                        job_id=self.job_id,
-                        url=url,
-                        records_count=len(records),
+                        extra={
+                            "job_id": self.job_id,
+                            "url": url,
+                            "records_count": len(records),
+                        },
                     )
                     
                     # Store records
                     await self._store_records(task, records, db)
                     
                     # Mark task as completed
-                    task.status = "completed"
-                    task.completed_at = datetime.utcnow()
+                    task.status = "completed"  # type: ignore
+                    task.completed_at = datetime.utcnow()  # type: ignore
                     db.commit()
                     
                     logger.info(
                         "records_persisted",
-                        job_id=self.job_id,
-                        url=url,
-                        records_count=len(records),
+                        extra={
+                            "job_id": self.job_id,
+                            "url": url,
+                            "records_count": len(records),
+                        },
                     )
                     
                     return True
@@ -179,10 +256,12 @@ class XMLProcessor:
                     # Timeout error - retry
                     logger.warning(
                         "fetch_timeout",
-                        job_id=self.job_id,
-                        url=url,
-                        attempt=attempt + 1,
-                        error="Request timeout",
+                        extra={
+                            "job_id": self.job_id,
+                            "url": url,
+                            "attempt": attempt + 1,
+                            "error": "Request timeout",
+                        },
                     )
                     
                     if attempt < self.MAX_RETRIES - 1:
@@ -193,10 +272,12 @@ class XMLProcessor:
                     # Network error - retry with backoff
                     logger.warning(
                         "fetch_failed_network",
-                        job_id=self.job_id,
-                        url=url,
-                        attempt=attempt + 1,
-                        error=str(e),
+                        extra={
+                            "job_id": self.job_id,
+                            "url": url,
+                            "attempt": attempt + 1,
+                            "error": str(e),
+                        },
                     )
                     
                     if attempt < self.MAX_RETRIES - 1:
@@ -207,14 +288,16 @@ class XMLProcessor:
                     # Malformed XML - don't retry
                     logger.error(
                         "parse_failed_malformed",
-                        job_id=self.job_id,
-                        url=url,
-                        error=str(e),
+                        extra={
+                            "job_id": self.job_id,
+                            "url": url,
+                            "error": str(e),
+                        },
                     )
                     
-                    task.status = "failed"
-                    task.error = f"Malformed XML: {str(e)}"
-                    task.completed_at = datetime.utcnow()
+                    task.status = "failed"  # type: ignore
+                    task.error = f"Malformed XML: {str(e)}"  # type: ignore
+                    task.completed_at = datetime.utcnow()  # type: ignore
                     db.commit()
                     
                     return False
@@ -223,30 +306,34 @@ class XMLProcessor:
                     # Unexpected error - log and fail
                     logger.error(
                         "processing_failed_unexpected",
-                        job_id=self.job_id,
-                        url=url,
-                        error=str(e),
-                        attempt=attempt + 1,
+                        extra={
+                            "job_id": self.job_id,
+                            "url": url,
+                            "error": str(e),
+                            "attempt": attempt + 1,
+                        },
                     )
                     
-                    task.status = "failed"
-                    task.error = str(e)
-                    task.completed_at = datetime.utcnow()
+                    task.status = "failed"  # type: ignore
+                    task.error = str(e)  # type: ignore
+                    task.completed_at = datetime.utcnow()  # type: ignore
                     db.commit()
                     
                     return False
             
             # All retries exhausted
-            task.status = "failed"
-            task.error = f"Failed after {self.MAX_RETRIES} attempts"
-            task.completed_at = datetime.utcnow()
+            task.status = "failed"  # type: ignore
+            task.error = f"Failed after {self.MAX_RETRIES} attempts"  # type: ignore
+            task.completed_at = datetime.utcnow()  # type: ignore
             db.commit()
             
             logger.error(
                 "fetch_exhausted_retries",
-                job_id=self.job_id,
-                url=url,
-                max_retries=self.MAX_RETRIES,
+                extra={
+                    "job_id": self.job_id,
+                    "url": url,
+                    "max_retries": self.MAX_RETRIES,
+                },
             )
             
             return False
@@ -256,6 +343,8 @@ class XMLProcessor:
         Fetch XML content from URL.
         Raises exceptions for network errors, malformed content, etc.
         """
+        if self.session is None:
+            raise RuntimeError("aiohttp session not initialized")
         async with self.session.get(url, allow_redirects=True) as response:
             if response.status == 404:
                 raise ValueError(f"URL not found (404): {url}")
@@ -285,10 +374,15 @@ class XMLProcessor:
             
             records = []
             for entry in feed.entries[:10]:  # Limit to 10 entries per feed
+                author_name = entry.get("author", "")
+                author_detail = entry.get("author_detail")
+                if not author_name and isinstance(author_detail, dict):
+                    author_name = author_detail.get("name", "")
+
                 record = {
                     "title": entry.get("title", ""),
                     "link": entry.get("link", ""),
-                    "author": entry.get("author", "") or entry.get("author_detail", {}).get("name", ""),
+                    "author": author_name,
                     "summary": entry.get("summary", "") or entry.get("description", ""),
                     "published_date": self._parse_date(entry),
                 }
@@ -308,21 +402,15 @@ class XMLProcessor:
     def _parse_date(self, entry: dict) -> Optional[datetime]:
         """Parse published date from feed entry."""
         try:
-            if "published" in entry:
-                parsed = feedparser._parse_date(entry.published)
-                if parsed:
-                    return datetime(*parsed[:6])
+            if "published_parsed" in entry:
+                published_parsed = entry.get("published_parsed")
+                if published_parsed:
+                    return datetime(*published_parsed[:6])
             
-            if "updated" in entry:
-                parsed = feedparser._parse_date(entry.updated)
-                if parsed:
-                    return datetime(*parsed[:6])
-            
-            if "published_parsed" in entry and entry.published_parsed:
-                return datetime(*entry.published_parsed[:6])
-            
-            if "updated_parsed" in entry and entry.updated_parsed:
-                return datetime(*entry.updated_parsed[:6])
+            if "updated_parsed" in entry:
+                updated_parsed = entry.get("updated_parsed")
+                if updated_parsed:
+                    return datetime(*updated_parsed[:6])
             
             return None
         except Exception:

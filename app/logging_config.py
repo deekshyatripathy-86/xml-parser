@@ -18,20 +18,15 @@ class JSONFormatter(logging.Formatter):
         }
         
         # Include extra fields from the record
-        if hasattr(record, "job_id"):
-            log_data["job_id"] = record.job_id
-        if hasattr(record, "url"):
-            log_data["url"] = record.url
-        if hasattr(record, "error"):
-            log_data["error"] = record.error
-        if hasattr(record, "url_count"):
-            log_data["url_count"] = record.url_count
-        if hasattr(record, "records_count"):
-            log_data["records_count"] = record.records_count
-        if hasattr(record, "attempt"):
-            log_data["attempt"] = record.attempt
-        if hasattr(record, "status_code"):
-            log_data["status_code"] = record.status_code
+        extra_fields = [
+            "job_id", "url", "error", "url_count",
+            "records_count", "attempt", "status_code",
+            "timestamp", "source",
+        ]
+        for field in extra_fields:
+            value = getattr(record, field, None)
+            if value is not None:
+                log_data[field] = value
         
         return json.dumps(log_data)
 
@@ -63,9 +58,17 @@ class StructuredLogger:
     def __init__(self, logger):
         self.logger = logger
     
+    def _apply_extra(self, record, kwargs):
+        """Apply extra fields to a log record."""
+        extra = kwargs.pop("extra", None)
+        if isinstance(extra, dict):
+            for key, value in extra.items():
+                setattr(record, key, value)
+        for key, value in kwargs.items():
+            setattr(record, key, value)
+
     def log(self, event_name: str, **kwargs):
         """Log an event with structured data."""
-        # Create a custom record with extra fields
         record = self.logger.makeRecord(
             self.logger.name,
             logging.INFO,
@@ -75,13 +78,9 @@ class StructuredLogger:
             (),
             None,
         )
-        
-        # Add custom fields to the record
-        for key, value in kwargs.items():
-            setattr(record, key, value)
-        
+        self._apply_extra(record, kwargs)
         self.logger.handle(record)
-    
+
     def info(self, event_name: str, **kwargs):
         """Log info level event."""
         record = self.logger.makeRecord(
@@ -93,10 +92,9 @@ class StructuredLogger:
             (),
             None,
         )
-        for key, value in kwargs.items():
-            setattr(record, key, value)
+        self._apply_extra(record, kwargs)
         self.logger.handle(record)
-    
+
     def warning(self, event_name: str, **kwargs):
         """Log warning level event."""
         record = self.logger.makeRecord(
@@ -108,10 +106,9 @@ class StructuredLogger:
             (),
             None,
         )
-        for key, value in kwargs.items():
-            setattr(record, key, value)
+        self._apply_extra(record, kwargs)
         self.logger.handle(record)
-    
+
     def error(self, event_name: str, **kwargs):
         """Log error level event."""
         record = self.logger.makeRecord(
@@ -123,6 +120,5 @@ class StructuredLogger:
             (),
             None,
         )
-        for key, value in kwargs.items():
-            setattr(record, key, value)
+        self._apply_extra(record, kwargs)
         self.logger.handle(record)

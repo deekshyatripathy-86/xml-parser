@@ -4,6 +4,7 @@ FastAPI application for concurrent XML parsing pipeline.
 import asyncio
 import logging
 from datetime import datetime
+from typing import Optional
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
@@ -13,10 +14,10 @@ from app.db import engine, SessionLocal, Base
 from app.models import Job, Task, Record
 from app.processor import XMLProcessor
 from app.schemas import JobStatusResponse, JobTaskResponse
-from app.logging_config import setup_logging
+from app.logging_config import StructuredLogger, setup_logging
 
 # Initialize logging
-logger = setup_logging()
+logger = StructuredLogger(setup_logging())
 
 # Create database tables
 Base.metadata.create_all(bind=engine)
@@ -60,8 +61,10 @@ async def create_job():
         
         logger.info(
             "job_created",
-            job_id=job_id,
-            timestamp=datetime.utcnow().isoformat(),
+            extra={
+                "job_id": job_id,
+                "timestamp": datetime.utcnow().isoformat(),
+            },
         )
         
         # Start processing in background
@@ -78,43 +81,62 @@ async def get_job_status(job_id: str):
     db = SessionLocal()
     
     try:
-        job = db.query(Job).filter(Job.id == job_id).first()
+        job: Optional[Job] = db.query(Job).filter(Job.id == job_id).first()
         if not job:
             logger.warning(
                 "job_not_found",
-                job_id=job_id,
-                timestamp=datetime.utcnow().isoformat(),
+                extra={
+                    "job_id": job_id,
+                    "timestamp": datetime.utcnow().isoformat(),
+                },
             )
             raise HTTPException(status_code=404, detail="Job not found")
         
         # Get task statistics
-        tasks = db.query(Task).filter(Task.job_id == job_id).all()
+        tasks: list[Task] = db.query(Task).filter(Task.job_id == job_id).all()
         total_urls = len(tasks)
         
         status_counts = {
-            "completed": len([t for t in tasks if t.status == "completed"]),
-            "failed": len([t for t in tasks if t.status == "failed"]),
-            "in_progress": len([t for t in tasks if t.status == "in_progress"]),
-            "pending": len([t for t in tasks if t.status == "pending"]),
+            "completed": len([t for t in tasks if str(t.status) == "completed"]),
+            "failed": len([t for t in tasks if str(t.status) == "failed"]),
+            "in_progress": len([t for t in tasks if str(t.status) == "in_progress"]),
+            "pending": len([t for t in tasks if str(t.status) == "pending"]),
         }
         
-        elapsed_seconds = None
-        if job.started_at:
+        elapsed_seconds: Optional[float] = None
+        started_at_val = job.started_at
+        if started_at_val is not None:
             end_time = job.completed_at or datetime.utcnow()
-            elapsed_seconds = (end_time - job.started_at).total_seconds()
+            elapsed_seconds = (end_time - started_at_val).total_seconds()
+
+                # Calculate useful metrics
+        success_rate = 0
+        if total_urls > 0:
+            success_rate = (status_counts["completed"] / total_urls) * 100
         
-        return JobStatusResponse(
+        # Estimate remaining time
+        estimated_remaining = None
+        if status_counts["in_progress"] > 0 and elapsed_seconds:
+            avg_time_per_url = elapsed_seconds / (status_counts["completed"] or 1)
+            remaining_urls = status_counts["pending"] + status_counts["in_progress"]
+            estimated_remaining = avg_time_per_url * remaining_urls
+
+        response = JobStatusResponse(
             job_id=job_id,
-            status=job.status,
+            status=str(job.status),
             total_urls=total_urls,
             completed=status_counts["completed"],
             failed=status_counts["failed"],
             in_progress=status_counts["in_progress"],
             pending=status_counts["pending"],
             elapsed_seconds=elapsed_seconds,
-            started_at=job.started_at,
-            completed_at=job.completed_at,
+            started_at=started_at_val,  # type: ignore
+            completed_at=job.completed_at,  # type: ignore
         )
+        response.success_rate = success_rate
+        response.estimated_remaining_seconds = estimated_remaining
+
+        return response
     finally:
         db.close()
 
@@ -125,11 +147,11 @@ async def get_job_tasks(job_id: str):
     db = SessionLocal()
     
     try:
-        job = db.query(Job).filter(Job.id == job_id).first()
+        job: Optional[Job] = db.query(Job).filter(Job.id == job_id).first()
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
         
-        tasks = db.query(Task).filter(Task.job_id == job_id).all()
+        tasks: list[Task] = db.query(Task).filter(Task.job_id == job_id).all()
         
         result = []
         for task in tasks:
@@ -139,14 +161,19 @@ async def get_job_tasks(job_id: str):
                 .filter(Record.task_id == task.id)
                 .count()
             )
+
+            duration = None
+            if task.started_at is not None and task.completed_at is not None:
+                duration = (task.completed_at - task.started_at).total_seconds()
             
             result.append(
                 JobTaskResponse(
-                    url=task.url,
-                    status=task.status,
-                    error=task.error,
+                    url=str(task.url) if task.url is not None else "",
+                    status=str(task.status) if task.status is not None else "unknown",
+                    error=str(task.error) if task.error is not None else None,
                     records_extracted=records_count,
-                    attempts=task.attempt_count,
+                    duration_seconds=duration,
+                    attempts=task.attempt_count if isinstance(task.attempt_count, int) else int(str(task.attempt_count)),
                 )
             )
         
@@ -171,14 +198,17 @@ async def process_job(job_id: str):
         
         logger.info(
             "job_processing_started",
-            job_id=job_id,
-            timestamp=datetime.utcnow().isoformat(),
+            extra={
+                "job_id": job_id,
+                "timestamp": datetime.utcnow().isoformat(),
+            },
         )
         
         # Update job status to processing
-        job = db.query(Job).filter(Job.id == job_id).first()
-        job.status = "processing"
-        db.commit()
+        job: Optional[Job] = db.query(Job).filter(Job.id == job_id).first()
+        if job:
+            job.status = "processing"  # type: ignore
+            db.commit()
         job_state[job_id]["status"] = "processing"
         
         # Get URLs and create tasks
@@ -186,9 +216,11 @@ async def process_job(job_id: str):
         
         logger.info(
             "urls_fetched",
-            job_id=job_id,
-            url_count=len(urls),
-            timestamp=datetime.utcnow().isoformat(),
+            extra={
+                "job_id": job_id,
+                "url_count": len(urls),
+                "timestamp": datetime.utcnow().isoformat(),
+            },
         )
         
         # Create task records
@@ -201,31 +233,37 @@ async def process_job(job_id: str):
         await processor.process_urls(urls, db)
         
         # Mark job as completed
-        job.status = "completed"
-        job.completed_at = datetime.utcnow()
-        db.commit()
+        if job:
+            job.status = "completed"  # type: ignore
+            job.completed_at = datetime.utcnow()  # type: ignore
+            db.commit()
         
         job_state[job_id]["status"] = "completed"
         job_state[job_id]["completed_at"] = datetime.utcnow()
         
         logger.info(
             "job_completed",
-            job_id=job_id,
-            timestamp=datetime.utcnow().isoformat(),
+            extra={
+                "job_id": job_id,
+                "timestamp": datetime.utcnow().isoformat(),
+            },
         )
     except Exception as e:
         logger.error(
             "job_processing_failed",
-            job_id=job_id,
-            error=str(e),
-            timestamp=datetime.utcnow().isoformat(),
+            extra={
+                "job_id": job_id,
+                "error": str(e),
+                "timestamp": datetime.utcnow().isoformat(),
+            },
         )
         
         # Mark job as failed
-        job = db.query(Job).filter(Job.id == job_id).first()
-        job.status = "failed"
-        job.completed_at = datetime.utcnow()
-        db.commit()
+        job_failed: Optional[Job] = db.query(Job).filter(Job.id == job_id).first()
+        if job_failed:
+            job_failed.status = "failed"  # type: ignore
+            job_failed.completed_at = datetime.utcnow()  # type: ignore
+            db.commit()
         
         job_state[job_id]["status"] = "failed"
         job_state[job_id]["completed_at"] = datetime.utcnow()

@@ -448,29 +448,3 @@ docker-compose exec db psql -U postgres -d xml_parser -c \
   "SELECT status, COUNT(*) as count FROM tasks GROUP BY status;"
 ```
 
-## Production Deployment Checklist
-
-- [ ] Replace in-memory job queue with persistent queue (Arq/RQ)
-- [ ] Add database migrations (Alembic)
-- [ ] Implement rate limiting (slowapi)
-- [ ] Add Prometheus metrics export
-- [ ] Configure structured logging to remote sink (ELK/Datadog)
-- [ ] Add distributed tracing (OpenTelemetry)
-- [ ] Implement circuit breaker for failing domains
-- [ ] Add request/response validation middleware
-- [ ] Configure CORS (if calling from browser)
-- [ ] Implement per-domain concurrency limits
-- [ ] Add health checks for dependencies (DB)
-- [ ] Implement graceful shutdown (drain in-flight requests)
-- [ ] Add request timeouts with jitter
-- [ ] Configure log rotation
-- [ ] Add APM instrumentation
-
-## References
-
-- [asyncio Documentation](https://docs.python.org/3/library/asyncio.html)
-- [aiohttp Documentation](https://docs.aiohttp.org/)
-- [feedparser Documentation](https://feedparser.readthedocs.io/)
-- [FastAPI Documentation](https://fastapi.tiangolo.com/)
-- [SQLAlchemy ORM](https://docs.sqlalchemy.org/en/20/orm/)
-- [PostgreSQL Connection Pooling](https://wiki.postgresql.org/wiki/Number_of_Database_Connections)
